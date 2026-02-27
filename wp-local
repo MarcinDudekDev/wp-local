@@ -1,0 +1,223 @@
+#!/bin/bash
+
+# wp-local - Local WordPress Development Environment
+# Version: 1.0.0 - Modular architecture
+# Description: Creates isolated WordPress instances with custom domains and SSL
+# License: MIT
+
+set -euo pipefail
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+WP_LOCAL_DIR="$HOME/.wp-local"
+WP_LOCAL_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib"
+CONFIG_FILE="$WP_LOCAL_DIR/config.json"
+PROXY_NAME="wp-local-proxy"
+AIW_PLUGIN_ZIP="$WP_LOCAL_DIR/plugins/all-in-one-wp-migration.zip"
+
+# Export for use in modules
+export WP_LOCAL_DIR WP_LOCAL_LIB CONFIG_FILE PROXY_NAME AIW_PLUGIN_ZIP
+
+# =============================================================================
+# MODULE LOADER
+# =============================================================================
+
+# Verify library directory exists
+if [ ! -d "$WP_LOCAL_LIB" ]; then
+    echo "Error: Library directory not found: $WP_LOCAL_LIB" >&2
+    exit 1
+fi
+
+# Source all numbered library modules in order
+for module in "$WP_LOCAL_LIB"/[0-9]*.sh; do
+    if [ -f "$module" ]; then
+        source "$module" || {
+            echo "Error: Failed to source $module" >&2
+            exit 1
+        }
+    fi
+done
+
+# =============================================================================
+# COMMAND DISPATCHER
+# =============================================================================
+
+case "${1:-help}" in
+    create)
+        source "$WP_LOCAL_LIB/commands/create.sh"
+        create_site "${2:-}"
+        ;;
+
+    migrate)
+        source "$WP_LOCAL_LIB/commands/migrate.sh"
+        shift  # Remove 'migrate'
+        migrate_site "$@"
+        ;;
+
+    rename)
+        source "$WP_LOCAL_LIB/commands/rename.sh"
+        rename_site "${2:-}" "${3:-}"
+        ;;
+
+    list)
+        source "$WP_LOCAL_LIB/commands/manage.sh"
+        list_sites
+        ;;
+
+    start)
+        source "$WP_LOCAL_LIB/commands/manage.sh"
+        start_site "${2:-}"
+        ;;
+
+    stop)
+        source "$WP_LOCAL_LIB/commands/manage.sh"
+        stop_site "${2:-}"
+        ;;
+
+    destroy)
+        source "$WP_LOCAL_LIB/commands/manage.sh"
+        destroy_site "${2:-}"
+        ;;
+
+    import)
+        source "$WP_LOCAL_LIB/commands/migrate.sh"
+        import_wpress "${2:-}" "${3:-}"
+        ;;
+
+    clone)
+        source "$WP_LOCAL_LIB/commands/migrate.sh"
+        shift  # Remove 'clone'
+        clone_site "$@"
+        ;;
+
+    open)
+        domain="${2:-}"
+        if [ -z "$domain" ]; then
+            error "Please specify a domain"
+            exit 1
+        fi
+        url=$(get_site_url "$domain")
+        if command -v xdg-open &>/dev/null; then
+            xdg-open "$url"
+        elif command -v open &>/dev/null; then
+            open "$url"
+        else
+            info "Open in browser: $url"
+        fi
+        ;;
+
+    logs)
+        domain="${2:-}"
+        if [ -z "$domain" ]; then
+            error "Please specify a domain"
+            exit 1
+        fi
+        site_dir=$(require_site_exists "$domain")
+        cd "$site_dir"
+        docker compose logs -f wordpress
+        ;;
+
+    shell)
+        domain="${2:-}"
+        if [ -z "$domain" ]; then
+            error "Please specify a domain"
+            exit 1
+        fi
+        container=$(get_wp_container "$domain")
+        # Try bash first, fall back to sh
+        docker exec -it "$container" bash 2>/dev/null || docker exec -it "$container" sh
+        ;;
+
+    upgrade)
+        source "$WP_LOCAL_LIB/commands/upgrade.sh"
+        upgrade_site "${2:-}"
+        ;;
+
+    simplify)
+        source "$WP_LOCAL_LIB/commands/upgrade.sh"
+        if [ "${2:-}" == "--all" ]; then
+            simplify_all
+        else
+            simplify_site "${2:-}"
+        fi
+        ;;
+
+    wp)
+        domain="${2:-}"
+        if [ -z "$domain" ]; then
+            error "Please specify a domain"
+            info "Usage: wp-local wp <domain> <command>"
+            exit 1
+        fi
+        container=$(get_wp_container "$domain")
+        shift 2
+        docker exec "$container" wp "$@" --allow-root
+        ;;
+
+    cron)
+        domain="${2:-}"
+        if [ -z "$domain" ]; then
+            # Run cron for all running sites
+            info "Running WP-Cron for all sites..."
+            mapfile -t containers < <(docker ps --format "{{.Names}}" | grep "^wp-" | grep -v "proxy\|redis" | sort)
+            if [ ${#containers[@]} -eq 0 ]; then
+                warn "No wp-local sites running"
+                exit 0
+            fi
+            for container in "${containers[@]}"; do
+                site_name="${container#wp-}"
+                if docker exec "$container" wp cron event run --due-now --allow-root 2>/dev/null; then
+                    success "$site_name: cron executed"
+                else
+                    warn "$site_name: no pending events"
+                fi
+            done
+        else
+            # Run cron for specific site
+            container=$(get_wp_container "$domain")
+            if ! is_container_running "$container"; then
+                error "Site $domain not running"
+                exit 1
+            fi
+            info "Running WP-Cron for $domain..."
+            docker exec "$container" wp cron event run --due-now --allow-root
+            success "Cron executed for $domain"
+        fi
+        ;;
+
+    mamp)
+        case "${2:-}" in
+            status)
+                mamp_status=$(detect_mamp)
+                if [ "$mamp_status" == "running" ]; then
+                    success "MAMP is running on ports 80/443"
+                else
+                    info "MAMP is stopped"
+                fi
+                ;;
+            stop)
+                stop_mamp
+                ;;
+            start)
+                start_mamp
+                ;;
+            *)
+                error "Unknown mamp command: ${2:-}"
+                info "Usage: wp-local mamp {status|stop|start}"
+                ;;
+        esac
+        ;;
+
+    help|--help|-h)
+        source "$WP_LOCAL_LIB/commands/help.sh"
+        show_help
+        ;;
+
+    *)
+        error "Unknown command: $1"
+        info "Run 'wp-local help' for usage"
+        exit 1
+        ;;
+esac
